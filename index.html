@@ -1,0 +1,205 @@
+import SwiftUI
+import AVKit
+
+// MARK: - Модель
+
+struct Channel: Identifiable, Hashable {
+    let id = UUID()
+    let name: String
+    let url: URL
+    let logo: URL?
+    let group: String?
+}
+
+// MARK: - Парсер M3U
+
+enum M3UParser {
+    static func parse(_ text: String) -> [Channel] {
+        var result: [Channel] = []
+        var name = ""
+        var logo: URL?
+        var group: String?
+        
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXTINF") {
+                if let comma = line.lastIndex(of: ",") {
+                    name = String(line[line.index(after: comma)...])
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                logo = attr("tvg-logo", in: line).flatMap { URL(string: $0) }
+                group = attr("group-title", in: line)
+            } else if !line.isEmpty, !line.hasPrefix("#"), let url = URL(string: line) {
+                result.append(Channel(
+                    name: name.isEmpty ? url.lastPathComponent : name,
+                    url: url, logo: logo, group: group))
+                name = ""; logo = nil; group = nil
+            }
+        }
+        return result
+    }
+    
+    private static func attr(_ key: String, in line: String) -> String? {
+        guard let r = line.range(of: "\(key)=\"") else { return nil }
+        let rest = line[r.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        let value = String(rest[..<end])
+        return value.isEmpty ? nil : value
+    }
+}
+
+// MARK: - Загрузка плейлиста
+
+@MainActor
+final class PlaylistViewModel: ObservableObject {
+    @Published var address = UserDefaults.standard.string(forKey: "playlistURL") ?? ""
+    @Published var channels: [Channel] = []
+    @Published var isLoading = false
+    @Published var error: String?
+    
+    func load() async {
+        let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text), url.scheme?.hasPrefix("http") == true else {
+            error = "Неверный адрес плейлиста"
+            return
+        }
+        isLoading = true
+        error = nil
+        defer { isLoading = false }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let content = String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+            let list = M3UParser.parse(content)
+            if list.isEmpty {
+                error = "В плейлисте не найдено каналов"
+            } else {
+                channels = list
+                UserDefaults.standard.set(text, forKey: "playlistURL")
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Плеер (с поддержкой AirPlay)
+
+struct PlayerView: UIViewControllerRepresentable {
+    let url: URL
+    
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        try? AVAudioSession.sharedInstance().setCategory(.playback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        
+        let vc = AVPlayerViewController()
+        let player = AVPlayer(url: url)
+        player.allowsExternalPlayback = true
+        vc.player = player
+        player.play()
+        return vc
+    }
+    
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {}
+    
+    static func dismantleUIViewController(_ vc: AVPlayerViewController, coordinator: ()) {
+        vc.player?.pause()
+        vc.player = nil
+    }
+}
+
+// MARK: - Экраны
+
+struct ContentView: View {
+    @StateObject private var vm = PlaylistViewModel()
+    @State private var selected: Channel?
+    
+    private let columns = [GridItem(.adaptive(minimum: 150), spacing: 16)]
+    
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    HStack {
+                        TextField("Адрес плейлиста (M3U)", text: $vm.address)
+                            .textFieldStyle(.roundedBorder)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .submitLabel(.go)
+                            .onSubmit { Task { await vm.load() } }
+                        Button("Загрузить") {
+                            Task { await vm.load() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    
+                    if vm.isLoading { ProgressView() }
+                    if let error = vm.error {
+                        Text(error).foregroundStyle(.red)
+                    }
+                    
+                    LazyVGrid(columns: columns, spacing: 16) {
+                        ForEach(vm.channels) { channel in
+                            Button { selected = channel } label: {
+                                ChannelCard(channel: channel)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("ТВ каналы")
+        }
+        .fullScreenCover(item: $selected) { channel in
+            ZStack(alignment: .topLeading) {
+                PlayerView(url: channel.url).ignoresSafeArea()
+                Button {
+                    selected = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white, .black.opacity(0.5))
+                        .padding()
+                }
+            }
+        }
+        .task {
+            if !vm.address.isEmpty { await vm.load() }
+        }
+    }
+}
+
+struct ChannelCard: View {
+    let channel: Channel
+    
+    var body: some View {
+        VStack(spacing: 8) {
+            AsyncImage(url: channel.logo) { image in
+                image.resizable().scaledToFit()
+            } placeholder: {
+                Image(systemName: "tv").font(.system(size: 36))
+            }
+            .frame(height: 70)
+            
+            Text(channel.name)
+                .font(.footnote)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 130)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary))
+    }
+}
+
+// MARK: - Точка входа
+
+@main
+struct IPTVApp: App {
+    var body: some Scene {
+        WindowGroup { ContentView() }
+    }
+}
+
